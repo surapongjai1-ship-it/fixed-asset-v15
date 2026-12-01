@@ -553,7 +553,10 @@
     // ===================== โหมดทดลอง (?demo) =====================
     // ใช้ข้อมูลจากไฟล์ backup ที่ผู้ใช้เลือกจากเครื่อง ทำงานในหน่วยความจำของเบราว์เซอร์อย่างเดียว
     // ไม่เชื่อมต่อ Firebase เลย · ปิด/รีเฟรชหน้าแล้วทุกอย่างหายไป
-    const DEMO = new URLSearchParams(location.search).has('demo');
+    // ลิงก์ทดลอง (Vercel branch demo-trial): บังคับเป็นโหมดทดลองเสมอ ไม่มีทางต่อฐานข้อมูลจริง
+    const TRIAL_SITE = /-git-demo-trial-/i.test(location.hostname);
+    const DEMO = TRIAL_SITE || new URLSearchParams(location.search).has('demo');
+    const DEMO_LOCAL = new URLSearchParams(location.search).get('demo') === 'local';   // แอปจำลองบน localhost (fixed-asset-mock)
 
     function createDemoStore() {
       const cols = new Map();                       // ชื่อคอลเลกชัน → Map(id → data)
@@ -671,11 +674,13 @@
           apply() { applyData(col(c).get(id), data); return c; } }),
         delete: (c, id) => ({ validate() {}, apply() { col(c).delete(id); return c; } }),
       };
+      let onWrite = null;
       function commit(ops) {
         return tick(() => {
           ops.forEach(o => o.validate());
           const touched = new Set(ops.map(o => o.apply()));
           touched.forEach(notify);
+          if (onWrite) onWrite(touched);
         });
       }
       function docRef(colName, id) {
@@ -717,12 +722,19 @@
       };
 
       // --- โหลดข้อมูลจากไฟล์ backup (รูปแบบ [{ id, data }]) ---
+      const dec = (v) => (v && typeof v === 'object' && !Array.isArray(v) && '__ts' in v) ? new DemoTimestamp(v.__ts)
+        : Array.isArray(v) ? v.map(dec)
+        : (v && typeof v === 'object') ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, dec(x)])) : v;
+      const enc = (v) => (v instanceof DemoTimestamp) ? { __ts: v.toMillis() }
+        : Array.isArray(v) ? v.map(enc)
+        : (v && typeof v === 'object') ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, enc(x)])) : v;
       function load(colName, docs) {
         const m = col(colName);
-        docs.forEach(d => m.set(d.id, clone(d.data || {})));
+        docs.forEach(d => m.set(d.id, dec(clone(d.data || {}))));
       }
+      const dump = (only) => Object.fromEntries([...cols].filter(([name]) => !only || only.has(name)).map(([name, m]) => [name, [...m].map(([id, data]) => ({ id, data: enc(data) }))]));
       const count = (colName) => col(colName).size;
-      return { db, fsMod, FieldValue, load, count };
+      return { db, fsMod, FieldValue, load, count, dump, setOnWrite: (fn) => { onWrite = fn; } };
     }
 
     const demoStore = DEMO ? createDemoStore() : null;
@@ -833,11 +845,81 @@
         msg.innerText = 'อ่านไฟล์ไม่สำเร็จ: ' + err.message;
       }
     }
+    // ข้อมูลตัวอย่าง (สมมติทั้งหมด ไม่ใช่ข้อมูลจริง) สำหรับฝึกใช้ — ไม่ต้องมีไฟล์ backup
+    const SAMPLE_COMPANY = 'ตัวอย่างฝึกใช้';
+    function loadDemoSample() {
+      const things = [
+        ['โต๊ะทำงาน', 'เฟอร์นิเจอร์'], ['เก้าอี้สำนักงาน', 'เฟอร์นิเจอร์'], ['ตู้เอกสารเหล็ก', 'เฟอร์นิเจอร์'],
+        ['คอมพิวเตอร์ตั้งโต๊ะ', 'คอมพิวเตอร์'], ['โน้ตบุ๊ก', 'คอมพิวเตอร์'], ['จอมอนิเตอร์ 24 นิ้ว', 'คอมพิวเตอร์'],
+        ['เครื่องพิมพ์เลเซอร์', 'อุปกรณ์สำนักงาน'], ['เครื่องถ่ายเอกสาร', 'อุปกรณ์สำนักงาน'], ['โปรเจกเตอร์', 'อุปกรณ์สำนักงาน'],
+        ['เครื่องปรับอากาศ 18000 BTU', 'เครื่องใช้ไฟฟ้า'], ['ตู้เย็น', 'เครื่องใช้ไฟฟ้า'], ['ไมโครเวฟ', 'เครื่องใช้ไฟฟ้า'],
+      ];
+      const rooms = ['T1F1 ห้องประชุม 1', 'T1F1 โถงต้อนรับ', 'T1F2 ฝ่ายบัญชี', 'T1F2 ฝ่ายบุคคล', 'T1F3 ฝ่ายไอที', 'T1F3 ห้องเซิร์ฟเวอร์', 'T2F1 คลังสินค้า', 'T2F1 ห้องเก็บของ'];
+      const now = new Date().toISOString();
+      const docs = [];
+      for (let i = 1; i <= 120; i++) {
+        const [name, category] = things[(i * 7) % things.length];
+        const code = String(90000000 + i * 13);
+        const docId = 'sample_' + code;
+        docs.push({ id: docId, data: {
+          id: i, code, name: name + ' #' + String(i).padStart(3, '0'), category,
+          location: rooms[i % rooms.length], owner: '', remark: '',
+          company: SAMPLE_COMPANY, auditType: 'สุ่ม', status: '', tag: '',
+          images: [], imageCount: 0, docId, createdAt: now,
+        } });
+      }
+      demoStore.load(ASSETS_COL, docs);
+      demoStore.load('skyai_meta', [{ id: 'companies', data: { names: [SAMPLE_COMPANY] } }]);
+      currentCompany = SAMPLE_COMPANY;
+      demoReady = true;
+      document.getElementById('demoPicker').classList.add('hidden');
+      document.getElementById('demoBanner').classList.remove('hidden');
+      document.getElementById('demoBannerText').innerText = '🧪 โหมดทดลอง · ข้อมูลตัวอย่าง · ไม่บันทึกจริง';
+      window.onload();
+    }
+    // แอปจำลองบน localhost: โหลดข้อมูลจาก /mock/state แล้วบันทึกกลับให้เองหลังกดทุกครั้ง (รีเฟรชแล้วข้อมูลยังอยู่)
+    // บันทึกเฉพาะ collection ที่เปลี่ยน (ข้อมูลจริงใหญ่หลายสิบ MB ส่งทั้งหมดทุกครั้งจะช้า)
+    let localSaveTimer = null, localSaving = Promise.resolve();
+    const localDirty = new Set();
+    let localInFlight = 0;
+    function saveLocalState(touched) {
+      (touched || []).forEach(c => localDirty.add(c));
+      clearTimeout(localSaveTimer);
+      localSaveTimer = setTimeout(() => {
+        localSaveTimer = null;
+        const names = new Set(localDirty); localDirty.clear();
+        const body = JSON.stringify({ savedAt: new Date().toISOString(), cols: demoStore.dump(names) });
+        localInFlight++;
+        localSaving = localSaving.then(() => fetch('/mock/state', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }))
+          .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); })
+          .catch(err => { console.error(err); names.forEach(c => localDirty.add(c)); alert('บันทึกลงเครื่องไม่สำเร็จ — ตรวจว่าหน้าต่างเซิร์ฟเวอร์ (start.bat) ยังเปิดอยู่'); })
+          .finally(() => { localInFlight--; });
+      }, 400);
+    }
+    // ยังบันทึกไม่เสร็จ → ถามก่อนปิด/รีเฟรช
+    window.addEventListener('beforeunload', (e) => { if (DEMO_LOCAL && (localSaveTimer || localDirty.size || localInFlight)) { e.preventDefault(); e.returnValue = ''; } });
+    async function loadDemoLocal() {
+      try {
+        const st = await fetch('/mock/state', { cache: 'no-store' }).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
+        for (const [name, docs] of Object.entries(st.cols || {})) demoStore.load(name, docs);
+      } catch (err) {
+        document.getElementById('demoPicker').classList.remove('hidden');
+        document.getElementById('demoPickerMsg').innerText = 'ต่อเซิร์ฟเวอร์ในเครื่องไม่ได้ (' + err.message + ') — เปิด start.bat ในโฟลเดอร์ fixed-asset-mock ก่อน';
+        return;
+      }
+      demoStore.setOnWrite(saveLocalState);
+      demoReady = true;
+      document.getElementById('demoBanner').classList.remove('hidden');
+      document.getElementById('demoBannerText').innerText = '💻 แอปจำลองในเครื่องนี้ · ไม่เชื่อมฐานข้อมูลจริง';
+      window.onload();
+    }
     window.onload = function() {
+      if (DEMO_LOCAL && !demoReady) { loadDemoLocal(); return; }
+      if (DEMO && !demoReady && (TRIAL_SITE || new URLSearchParams(location.search).get('demo') === 'sample')) { loadDemoSample(); return; }
       if (DEMO && !demoReady) { document.getElementById('demoPicker').classList.remove('hidden'); return; }
       syncLocationFilterLabel();
       syncInspectorLabel();
-      if (DEMO) document.querySelectorAll('[data-demo-label]').forEach(el => { el.innerText = 'ออกจากโหมดทดลอง'; });
+      if (DEMO) document.querySelectorAll('[data-demo-label]').forEach(el => { el.innerText = TRIAL_SITE ? 'เริ่มใหม่ (ล้างที่ลองกดไว้)' : 'ออกจากโหมดทดลอง'; });
       if (!getInspectorName()) setTimeout(askInspectorName, 600);
 
       const savedMeta = localStorage.getItem('skyai_meta');
@@ -852,7 +934,7 @@
 
       // โหลดเฉพาะบริษัทที่เปิดอยู่ (เดิมโหลดทุกบริษัท ~1,750 รายการทุกครั้งที่เปิดแอป)
       // รายชื่อบริษัทมาจากเอกสารเล็ก ๆ skyai_meta/companies, จำนวนบน Tab มาจากการนับฝั่งเซิร์ฟเวอร์
-      try { currentCompany = localStorage.getItem('skyai_last_company') || currentCompany; } catch (e) {}
+      if (!DEMO || DEMO_LOCAL) try { currentCompany = localStorage.getItem(DEMO_LOCAL ? 'skyai_mock_last_company' : 'skyai_last_company') || currentCompany; } catch (e) {}
       watchCompanyList();
       watchRoundsMeta();
 
@@ -2447,7 +2529,7 @@
 
     function switchCompany(company) {
       currentCompany = company;
-      try { localStorage.setItem('skyai_last_company', company); } catch (e) {}
+      if (!DEMO || DEMO_LOCAL) try { localStorage.setItem(DEMO_LOCAL ? 'skyai_mock_last_company' : 'skyai_last_company', company); } catch (e) {}
       subscribeCompany(company);
       currentPage = 1;
       // สลับบริษัท = ล้างตัวกรองทุกตัว (เดิมแท็บสถานะกับคำค้นหาค้างไว้ ทำให้บริษัทใหม่ดูเหมือนไม่มีรายการ)
@@ -4081,12 +4163,14 @@
         เลือกไฟล์ backup
         <input type="file" accept=".json,application/json" multiple class="hidden" onchange="loadDemoFiles(this.files)">
       </label>
+      <div class="text-center text-xs text-slate-400">หรือ</div>
+      <button onclick="loadDemoSample()" class="w-full bg-white border-2 border-orange-500 text-orange-600 hover:bg-orange-50 font-bold py-2.5 rounded-lg">ใช้ข้อมูลตัวอย่าง (ไม่ต้องมีไฟล์)</button>
       <div id="demoPickerMsg" class="text-xs text-red-600 min-h-[1rem]"></div>
       <a href="./" class="block text-center text-xs text-slate-500 hover:underline">ออกจากโหมดทดลอง กลับไปใช้ข้อมูลจริง</a>
     </div>
   </div>
   <div id="demoBanner" class="hidden fixed inset-0 z-[98] pointer-events-none border-4 border-orange-500">
-    <div class="absolute top-0 left-1/2 -translate-x-1/2 bg-orange-500 text-white text-[11px] font-bold px-3 py-0.5 rounded-b-lg shadow">🧪 โหมดทดลอง · ข้อมูลจาก backup · ไม่บันทึกจริง</div>
+    <div class="absolute top-0 left-1/2 -translate-x-1/2 bg-orange-500 text-white text-[11px] font-bold px-3 py-0.5 rounded-b-lg shadow" id="demoBannerText">🧪 โหมดทดลอง · ข้อมูลจาก backup · ไม่บันทึกจริง</div>
   </div>
   <!-- รอบการตรวจ -->
   <div id="roundsModal" class="hidden fixed inset-0 z-[85] bg-black/50 flex items-end sm:items-center justify-center sm:p-4" onclick="if(event.target===this)closeRounds()">
