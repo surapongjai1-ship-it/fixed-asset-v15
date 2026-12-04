@@ -598,6 +598,7 @@
           const x = cmpVal(data[f]), y = cmpVal(v);
           if (op === '==') return x === y;
           if (op === 'in') return Array.isArray(v) && v.some(z => cmpVal(z) === x);
+          if (op === 'not-in') return x !== undefined && x !== null && Array.isArray(v) && !v.some(z => cmpVal(z) === x);
           if (x === undefined || x === null) return false;
           if (op === '>=') return x >= y;
           if (op === '>') return x > y;
@@ -1073,6 +1074,7 @@
         if (target !== currentCompany || !assetsUnsub) switchCompany(target);
         else updateCompanyTabs();
         refreshCompanyCounts();
+        restoreOrphanTabs(names);
       }, (err) => showAssetsError(err));
     }
 
@@ -1100,11 +1102,67 @@
       }
     }
 
+    // บันทึกรายชื่อ Tab · ถ้าไม่สำเร็จต้องบอกผู้ใช้ (เดิมเงียบ ทำให้ Tab หายจากเครื่องอื่นโดยไม่มีใครรู้)
+    function companyListWriteFailed(action, name, err) {
+      console.error(action, name, err);
+      alert(`⚠️ ${action} "${name}" ในรายชื่อ Tab ไม่สำเร็จ: ${err && err.message}
+
+รายการไม่ได้หาย — เปิดแอปใหม่อีกครั้ง ระบบจะซ่อมรายชื่อ Tab ให้เอง`);
+    }
     function addCompanyName(name) {
-      if (name) companyListRef.set({ names: FieldValueImpl.arrayUnion(name) }, { merge: true }).catch(() => {});
+      if (!name) return Promise.resolve();
+      return companyListRef.set({ names: FieldValueImpl.arrayUnion(name) }, { merge: true })
+        .catch(err => companyListWriteFailed('เพิ่มชื่อ', name, err));
     }
     function removeCompanyName(name) {
-      if (name) companyListRef.set({ names: FieldValueImpl.arrayRemove(name) }, { merge: true }).catch(() => {});
+      if (!name) return Promise.resolve();
+      return companyListRef.set({ names: FieldValueImpl.arrayRemove(name) }, { merge: true })
+        .catch(err => companyListWriteFailed('ลบชื่อ', name, err));
+    }
+
+    // ---- (3) ซ่อมรายชื่อ Tab: มีรายการที่ชื่อ Tab ไม่อยู่ในรายชื่อ → ใส่ชื่อกลับให้เอง ----
+    // ตรวจครั้งเดียวต่อการเปิดแอป · ปกติไม่มีรายการหลุด จึงอ่านแค่ 0–1 เอกสาร
+    // (not-in รับได้ไม่เกิน 10 ชื่อ — Tab มากกว่านั้นข้ามการตรวจ)
+    let orphanCheckDone = false;
+    async function restoreOrphanTabs(names) {
+      if (orphanCheckDone || !names.length || names.length > 10) return;
+      if (!DEMO && !navigator.onLine) return;
+      orphanCheckDone = true;
+      const known = [...names];
+      const found = [];
+      try {
+        while (known.length <= 10) {
+          const snap = await db.collection(ASSETS_COL).where('company', 'not-in', known).limit(1).get();
+          if (snap.empty) break;
+          const c = snap.docs[0].data().company;
+          if (!c || known.includes(c)) break;
+          known.push(c);
+          found.push(c);
+        }
+        if (!found.length) return;
+        await companyListRef.set({ names: FieldValueImpl.arrayUnion(...found) }, { merge: true });
+        console.warn('ซ่อมรายชื่อ Tab ที่หลุด:', found);
+        showToast(`กู้ Tab ที่หายกลับมาแล้ว: ${found.join(', ')}`);
+      } catch (e) {
+        console.warn('ตรวจรายชื่อ Tab ไม่สำเร็จ', e);
+      }
+    }
+
+    // ---- (2) ล็อกจอระหว่างลบ/เปลี่ยนชื่อ Tab (กันกดสลับ Tab กลางทาง) ----
+    function lockScreen(text) {
+      let el = document.getElementById('screenLock');
+      if (!el) {
+        el = document.createElement('div');
+        el.id = 'screenLock';
+        el.className = 'fixed inset-0 z-[99] bg-slate-900/50 flex items-center justify-center p-6';
+        el.innerHTML = '<div class="bg-white rounded-2xl shadow-2xl px-6 py-5 text-center max-w-xs"><i class="fa-solid fa-spinner fa-spin text-2xl text-blue-600"></i><div class="mt-2 font-bold text-slate-800"></div><div class="mt-1 text-xs text-slate-500">กรุณารอจนเสร็จ อย่าปิดหรือสลับ Tab</div></div>';
+        document.body.appendChild(el);
+      }
+      el.querySelector('.font-bold').innerText = text;
+    }
+    function unlockScreen() {
+      const el = document.getElementById('screenLock');
+      if (el) el.remove();
     }
 
     async function refreshCompanyCounts() {
@@ -1653,44 +1711,44 @@
     }
 
     async function renameCurrentCompany() {
-      const newName = prompt(`เปลี่ยนชื่อบริษัทสำหรับ Tab "${currentCompany}" เป็น:`, currentCompany);
-      if (!newName || !newName.trim() || newName.trim() === currentCompany) return;
+      // จำชื่อ Tab ไว้ตั้งแต่ตอนกด — เดิมอ่าน currentCompany ตอนทำเสร็จ ถ้าผู้ใช้สลับ Tab ระหว่างรอ จะลบชื่อ Tab ผิดตัว
+      const oldName = currentCompany;
+      const newName = prompt(`เปลี่ยนชื่อบริษัทสำหรับ Tab "${oldName}" เป็น:`, oldName);
+      if (!newName || !newName.trim() || newName.trim() === oldName) return;
 
       const sanitizedNewName = newName.trim();
-      const companyAssets = assets.filter(a => a.company === currentCompany);
+      const companyAssets = assets.filter(a => a.company === oldName);
 
       if (companyAssets.length === 0) {
         alert("ไม่พบรายการทรัพย์สินใน Tab นี้");
         return;
       }
 
-      if (companyMetadata[currentCompany]) {
-        companyMetadata[sanitizedNewName] = { ...companyMetadata[currentCompany] };
-        delete companyMetadata[currentCompany];
+      if (companyMetadata[oldName]) {
+        companyMetadata[sanitizedNewName] = { ...companyMetadata[oldName] };
+        delete companyMetadata[oldName];
       } else {
         companyMetadata[sanitizedNewName] = { inspector: "", date: "" };
       }
       localStorage.setItem('skyai_meta', JSON.stringify(companyMetadata));
 
+      lockScreen(`กำลังเปลี่ยนชื่อ Tab เป็น "${sanitizedNewName}"`);
       try {
-        const chunkSize = 400;
-        for (let i = 0; i < companyAssets.length; i += chunkSize) {
-          const chunk = companyAssets.slice(i, i + chunkSize);
-          const batch = db.batch();
-          chunk.forEach(item => {
-            const docRef = db.collection("skyai_assets_v9_clean").doc(item.docId);
-            batch.update(docRef, { company: sanitizedNewName });
-          });
-          await batch.commit();
-        }
-
-        const oldName = currentCompany;
-        addCompanyName(sanitizedNewName);
-        removeCompanyName(oldName);
+        // ใส่ชื่อใหม่ก่อน แล้วค่อยย้ายรายการ แล้วค่อยเอาชื่อเก่าออก → ถ้าหยุดกลางทาง ทุกรายการยังมี Tab ให้เห็นเสมอ
+        await addCompanyName(sanitizedNewName);
+        await commitInChunks(companyAssets, (batch, item) => {
+          batch.update(db.collection(ASSETS_COL).doc(item.docId), { company: sanitizedNewName });
+        }, 'กำลังเปลี่ยนชื่อ');
+        await removeCompanyName(oldName);
+        unlockScreen();
         switchCompany(sanitizedNewName);
         alert(`เปลี่ยนชื่อ Tab เป็น "${sanitizedNewName}" เรียบร้อยแล้ว!`);
       } catch (err) {
-        alert("เกิดข้อผิดพลาดในการเปลี่ยนชื่อ: " + err.message);
+        unlockScreen();
+        alert("เกิดข้อผิดพลาดในการเปลี่ยนชื่อ: " + err.message +
+          (err.doneCount ? `
+
+ย้ายไปแล้ว ${err.doneCount} จาก ${companyAssets.length} รายการ — ทั้งสอง Tab ยังอยู่ กดเปลี่ยนชื่อ Tab "${oldName}" อีกครั้งเพื่อทำต่อ` : ''));
       }
     }
 
@@ -1995,31 +2053,40 @@
     }
 
     function confirmDeleteCurrentCompany() {
-      const companyAssets = assets.filter(a => a.company === currentCompany);
+      // จำชื่อ Tab ไว้ตั้งแต่ตอนกด — เดิมอ่าน currentCompany ตอนทำเสร็จ ถ้าผู้ใช้สลับ Tab ระหว่างรอ จะลบชื่อ Tab ผิดตัว
+      const deleted = currentCompany;
+      const companyAssets = assets.filter(a => a.company === deleted);
       if (companyAssets.length === 0) return alert("ไม่มีข้อมูลในบริษัทนี้ให้ลบครับ");
 
-      if (!confirm(`⚠️ ยืนยันการลบ Tab บริษัท "${currentCompany}" (${companyAssets.length} รายการ) ไปยังถังขยะ?`)) return;
+      if (!confirm(`⚠️ ยืนยันการลบ Tab บริษัท "${deleted}" (${companyAssets.length} รายการ) ไปยังถังขยะ?`)) return;
 
       const deletedAt = new Date().toISOString();
+      lockScreen(`กำลังย้าย Tab "${deleted}" ไปถังขยะ`);
       commitInChunks(companyAssets, (batch, item) => {
-        const mainRef = db.collection("skyai_assets_v9_clean").doc(item.docId);
+        const mainRef = db.collection(ASSETS_COL).doc(item.docId);
         const trashRef = db.collection("skyai_trash_v9").doc();
         batch.set(trashRef, { ...item, originalDocId: item.docId, deletedAt });
         batch.delete(mainRef);
-      }, 'กำลังย้ายไปถังขยะ', 2).then(() => {
+      }, 'กำลังย้ายไปถังขยะ', 2).then(async () => {
         refreshTrashCounts();
-        const deleted = currentCompany;
         delete companyMetadata[deleted];
+        await removeCompanyName(deleted);
+        unlockScreen();
         alert(`ย้ายข้อมูลบริษัท "${deleted}" ไปยังถังขยะเรียบร้อยแล้ว`);
-        removeCompanyName(deleted);
-        const remaining = companyNames.filter(c => c !== deleted);
-        switchCompany(remaining.length > 0 ? remaining[0] : 'SKYAI');
+        if (currentCompany === deleted) {
+          const remaining = companyNames.filter(c => c !== deleted);
+          switchCompany(remaining.length > 0 ? remaining[0] : 'SKYAI');
+        }
       }).catch(err => {
+        unlockScreen();
         refreshTrashCounts();
-        alert(`ลบไม่สำเร็จ: ${err.message}\n\nย้ายไปถังขยะแล้ว ${err.doneCount || 0} จาก ${companyAssets.length} รายการ ` +
+        alert(`ลบไม่สำเร็จ: ${err.message}
+
+ย้ายไปถังขยะแล้ว ${err.doneCount || 0} จาก ${companyAssets.length} รายการ ` +
           `ที่เหลือยังอยู่ใน Tab นี้ กดลบ Tab อีกครั้งเพื่อทำต่อได้`);
       });
     }
+
 
     // --- HYPER SPEED SCANNER ---
     function openScannerModal() {
