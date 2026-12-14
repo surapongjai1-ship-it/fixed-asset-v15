@@ -550,7 +550,11 @@
     // ===================== โหมดทดลอง (?demo) =====================
     // ใช้ข้อมูลจากไฟล์ backup ที่ผู้ใช้เลือกจากเครื่อง ทำงานในหน่วยความจำของเบราว์เซอร์อย่างเดียว
     // ไม่เชื่อมต่อ Firebase เลย · ปิด/รีเฟรชหน้าแล้วทุกอย่างหายไป
-    const DEMO = new URLSearchParams(location.search).has('demo');
+    // ลิงก์ Preview ของ Vercel (ทุก .vercel.app ที่ไม่ใช่เว็บจริง) บังคับเป็นโหมดทดลองเสมอ
+    // กันคนลองกดลบ/แก้บน Preview แล้วไปโดนข้อมูลจริง (เคยเกิดกับ Tab MT / SKY ICT-HO)
+    const LIVE_HOST = 'fixed-asset-v15.vercel.app';
+    const PREVIEW_SITE = /\.vercel\.app$/i.test(location.hostname) && location.hostname.toLowerCase() !== LIVE_HOST;
+    const DEMO = PREVIEW_SITE || new URLSearchParams(location.search).has('demo');
 
     function createDemoStore() {
       const cols = new Map();                       // ชื่อคอลเลกชัน → Map(id → data)
@@ -824,10 +828,17 @@
       }
     }
     window.onload = function() {
-      if (DEMO && !demoReady) { document.getElementById('demoPicker').classList.remove('hidden'); return; }
+      if (DEMO && !demoReady) {
+        if (PREVIEW_SITE) {
+          document.getElementById('demoExitLink').classList.add('hidden');
+          document.getElementById('demoPreviewNote').classList.remove('hidden');
+        }
+        document.getElementById('demoPicker').classList.remove('hidden');
+        return;
+      }
       syncLocationFilterLabel();
       syncInspectorLabel();
-      if (DEMO) document.querySelectorAll('[data-demo-label]').forEach(el => { el.innerText = 'ออกจากโหมดทดลอง'; });
+      if (DEMO) document.querySelectorAll('[data-demo-label]').forEach(el => { el.innerText = PREVIEW_SITE ? 'เริ่มใหม่ (เลือกไฟล์ backup ใหม่)' : 'ออกจากโหมดทดลอง'; });
       if (!getInspectorName()) setTimeout(askInspectorName, 600);
 
       const savedMeta = localStorage.getItem('skyai_meta');
@@ -968,6 +979,12 @@
     // ใช้ก่อนบันทึกสถานะ: มีชื่อแล้วใช้เลย ยังไม่มีให้ถามก่อน
     async function ensureInspectorName() {
       return getInspectorName() || await askInspectorName();
+    }
+    // บรรทัด "ลบโดย ใคร · เมื่อไร" ในถังขยะ (ของที่ลบก่อนมีระบบนี้จะไม่มีชื่อ)
+    function deletedByLine(item) {
+      const when = item.deletedAt ? new Date(item.deletedAt).toLocaleString('th-TH', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+      const who = item.deletedBy ? esc(item.deletedBy) : '<span class="italic">ไม่ทราบชื่อ</span>';
+      return `🗑️ ลบโดย ${who}${when ? ` · ${when}` : ''}`;
     }
     // ฟิลด์ที่บันทึกพร้อมสถานะ (ยกเลิกสถานะ = ล้างชื่อ/เวลา)
     function checkFields(status, name) {
@@ -1757,6 +1774,7 @@
       const target = assets.find(a => a.docId === docId);
       const entry = galleryState.docId === docId ? galleryState.list[imgIndex] : null;
       if (!target || !entry) return;
+      const deletedBy = await ensureInspectorName();
 
       const batch = db.batch();
       batch.set(db.collection("skyai_image_trash_v9").doc(), {
@@ -1765,7 +1783,8 @@
         assetName: target.name,
         company: target.company,
         imageDataUrl: entry.src,
-        deletedAt: new Date().toISOString()
+        deletedAt: new Date().toISOString(),
+        deletedBy
       });
       const assetRef = db.collection(ASSETS_COL).doc(docId);
       if (entry.imageDocId) {
@@ -1802,6 +1821,7 @@
             </div>
             <div class="text-[10px] text-slate-700 truncate font-bold">${esc(item.assetCode)}</div>
             <div class="text-[9px] text-slate-500 truncate">${esc(item.assetName)}</div>
+            <div class="text-[9px] text-slate-400 truncate">${deletedByLine(item)}</div>
             <button onclick="restoreSingleImage(${js(item.trashImgId)})" class="w-full bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-medium py-1 rounded flex items-center justify-center gap-1">
               <i class="fa-solid fa-rotate-left"></i> กู้คืนรูปนี้
             </button>
@@ -1843,7 +1863,7 @@
     }
 
     // --- ลบทีละรายการ: ย้ายไปถังขยะ (กู้คืนได้) ไม่ได้ลบถาวร ---
-    function deleteSingleAsset(docId) {
+    async function deleteSingleAsset(docId) {
       const item = assets.find(a => a.docId === docId);
       if (!item) return;
       const imgCount = imgCountOf(item);
@@ -1851,12 +1871,13 @@
         (imgCount > 0 ? `\n(มีรูปถ่าย ${imgCount} รูป จะย้ายไปด้วย)` : '') +
         `\n\nรายการจะถูกย้ายไปถังขยะ กู้คืนได้ภายหลัง`;
       if (!confirm(msg)) return;
+      const deletedBy = await ensureInspectorName();
 
       const batch = db.batch();
       const trashRef = db.collection("skyai_trash_v9").doc();
       const data = { ...item };
       delete data.docId;
-      batch.set(trashRef, { ...data, originalDocId: docId, deletedAt: new Date().toISOString(), trashType: 'item' });
+      batch.set(trashRef, { ...data, originalDocId: docId, deletedAt: new Date().toISOString(), deletedBy, trashType: 'item' });
       batch.delete(db.collection("skyai_assets_v9_clean").doc(docId));
       batch.commit().then(refreshTrashCounts).catch(err => alert("ลบไม่สำเร็จ: " + err.message));
     }
@@ -1869,6 +1890,7 @@
       delete data.trashId;
       delete data.originalDocId;
       delete data.deletedAt;
+      delete data.deletedBy;
       delete data.trashType;
       delete data.docId;
 
@@ -1913,6 +1935,7 @@
                     <div class="text-[11px] font-mono font-bold text-blue-600 truncate">${esc(item.code)}</div>
                     <div class="text-[10px] text-slate-600 truncate">${esc(item.name || '')}</div>
                     <div class="text-[10px] text-slate-400 truncate">🏢 ${esc(item.company)}${imgCountOf(item) ? ` · 📸 ${imgCountOf(item)} รูป` : ''}</div>
+                    <div class="text-[10px] text-slate-400 truncate">${deletedByLine(item)}</div>
                   </div>
                   <div class="shrink-0 flex gap-1">
                     <button onclick="restoreSingleAsset(${js(item.trashId)})" class="bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] px-2.5 py-1 rounded shadow-sm">
@@ -1929,12 +1952,14 @@
         }
         for (let comp in grouped) {
           const totalImgs = grouped[comp].reduce((sum, i) => sum + imgCountOf(i), 0);
+          const latest = grouped[comp].reduce((a, b) => String(b.deletedAt || '') > String(a.deletedAt || '') ? b : a);
           html += `
             <div class="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2">
               <div class="flex justify-between items-center text-xs font-bold text-slate-700">
                 <div>
                   <span>🏢 บริษัท: ${esc(comp)} (${grouped[comp].length} รายการ)</span>
                   <span class="text-[10px] text-violet-600 ml-1.5 font-semibold">📸 มีรูปถ่าย ${totalImgs} รูป</span>
+                  <div class="text-[10px] text-slate-400 font-normal mt-0.5">${deletedByLine(latest)}</div>
                 </div>
                 <div class="shrink-0 flex gap-1">
                   <button onclick="restoreCompany(${js(comp)})" class="bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] px-2.5 py-1 rounded shadow-sm">
@@ -1971,6 +1996,7 @@
         delete restoreData.trashId;
         delete restoreData.originalDocId;
         delete restoreData.deletedAt;
+        delete restoreData.deletedBy;
 
         batch.set(mainRef, restoreData);
         batch.delete(trashRef);
@@ -2052,20 +2078,21 @@
       XLSX.writeFile(wb, "Asset_Import_Template.xlsx");
     }
 
-    function confirmDeleteCurrentCompany() {
+    async function confirmDeleteCurrentCompany() {
       // จำชื่อ Tab ไว้ตั้งแต่ตอนกด — เดิมอ่าน currentCompany ตอนทำเสร็จ ถ้าผู้ใช้สลับ Tab ระหว่างรอ จะลบชื่อ Tab ผิดตัว
       const deleted = currentCompany;
       const companyAssets = assets.filter(a => a.company === deleted);
       if (companyAssets.length === 0) return alert("ไม่มีข้อมูลในบริษัทนี้ให้ลบครับ");
 
       if (!confirm(`⚠️ ยืนยันการลบ Tab บริษัท "${deleted}" (${companyAssets.length} รายการ) ไปยังถังขยะ?`)) return;
+      const deletedBy = await ensureInspectorName();
 
       const deletedAt = new Date().toISOString();
       lockScreen(`กำลังย้าย Tab "${deleted}" ไปถังขยะ`);
       commitInChunks(companyAssets, (batch, item) => {
         const mainRef = db.collection(ASSETS_COL).doc(item.docId);
         const trashRef = db.collection("skyai_trash_v9").doc();
-        batch.set(trashRef, { ...item, originalDocId: item.docId, deletedAt });
+        batch.set(trashRef, { ...item, originalDocId: item.docId, deletedAt, deletedBy });
         batch.delete(mainRef);
       }, 'กำลังย้ายไปถังขยะ', 2).then(async () => {
         refreshTrashCounts();
@@ -3891,7 +3918,8 @@
         <input type="file" accept=".json,application/json" multiple class="hidden" onchange="loadDemoFiles(this.files)">
       </label>
       <div id="demoPickerMsg" class="text-xs text-red-600 min-h-[1rem]"></div>
-      <a href="./" class="block text-center text-xs text-slate-500 hover:underline">ออกจากโหมดทดลอง กลับไปใช้ข้อมูลจริง</a>
+      <a id="demoExitLink" href="./" class="block text-center text-xs text-slate-500 hover:underline">ออกจากโหมดทดลอง กลับไปใช้ข้อมูลจริง</a>
+      <p id="demoPreviewNote" class="hidden text-center text-xs text-slate-500">นี่คือลิงก์ Preview — ใช้ข้อมูลทดลองเสมอ ถ้าจะใช้ข้อมูลจริง เปิด <b>fixed-asset-v15.vercel.app</b></p>
     </div>
   </div>
   <div id="demoBanner" class="hidden fixed inset-0 z-[98] pointer-events-none border-4 border-orange-500">
@@ -3937,7 +3965,7 @@
     <div class="bg-white rounded-2xl shadow-2xl w-full max-w-sm p-5 space-y-3">
       <div>
         <h3 class="font-bold text-slate-900">ชื่อผู้ตรวจนับ</h3>
-        <p class="text-xs text-slate-500 mt-0.5">ใช้บันทึกว่าใครเป็นคนตรวจแต่ละรายการ · จำไว้ในเครื่องนี้ ไม่ต้องกรอกอีก</p>
+        <p class="text-xs text-slate-500 mt-0.5">ใช้บันทึกว่าใครเป็นคนตรวจ และใครเป็นคนลบรายการ · จำไว้ในเครื่องนี้ ไม่ต้องกรอกอีก</p>
       </div>
       <input id="inspectorNameInput" type="text" maxlength="40" placeholder="เช่น สมชาย" onkeydown="if(event.key==='Enter')saveInspectorName()"
         class="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2.5 text-base focus:outline-none focus:ring-2 focus:ring-blue-500">
